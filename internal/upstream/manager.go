@@ -2018,7 +2018,7 @@ func (m *Manager) ConnectAll(ctx context.Context) error {
 		// used to) let a reload re-dial servers their own client had paused
 		// (#1013). A user-driven config change for THIS server still reconnects
 		// it — the supervisor plans ActionReconnect, which bypasses the gate.
-		if info := client.GetConnectionInfo(); !info.ShouldAutoReconnect(time.Now()) {
+		if info := client.GetConnectionInfo(); types.RecoverableSecretDependency(info.LastError) || !info.ShouldAutoReconnect(time.Now()) {
 			m.logger.Debug("Client backoff active, skipping connect attempt",
 				zap.String("id", id),
 				zap.String("name", client.GetConfig().Name),
@@ -3722,6 +3722,18 @@ func (m *Manager) DisconnectServer(serverName string) error {
 		zap.String("server", serverName))
 
 	return nil
+}
+
+// MarkCurrentUserLoggedOut atomically selects and marks the live instance.
+// Automatic secret recovery cannot replace it between these two operations.
+func (m *Manager) MarkCurrentUserLoggedOut(name string) (*managed.Client, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.clients[name]
+	if ok && c != nil {
+		c.SetUserLoggedOut(true)
+	}
+	return c, ok
 }
 
 // SetUserLoggedOut marks a server as explicitly logged out by the user.

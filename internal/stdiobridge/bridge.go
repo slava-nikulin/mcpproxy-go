@@ -112,6 +112,9 @@ type Bridge struct {
 	sess          sessionHeaders
 	trusted       bool
 	initReq       *pending
+	contract      initContract
+	sessionBound  bool   // a request may have established state we cannot replay
+	streamOpened  bool   // this generation established its standalone SSE stream
 	heldFailed    bool   // failHeld ran: a later request is answered at admission
 	heldFailMsg   string // the message failHeld used
 	initializedIn bool   // client's notifications/initialized was read
@@ -150,8 +153,7 @@ type pending struct {
 	cancelled bool
 	done      bool
 	gen       uint64
-	// msgInitialized is the client's notifications/initialized when it was
-	// read before the initialize answer (first initialize only).
+	// Retain the client's notifications/initialized for idle recovery.
 	msgInitialized *message
 	ex             *exchange
 	wrote          chan struct{} // closed once the request was written
@@ -740,12 +742,12 @@ func (b *Bridge) clientNotification(m *message) {
 			return
 		}
 		b.initializedIn = true
+		b.initReq.msgInitialized = m
 		if b.phase == phaseInitialized {
 			b.mu.Unlock()
 			go b.completeHandshake(m)
 			return
 		}
-		b.initReq.msgInitialized = m
 		b.mu.Unlock()
 		return
 	}
@@ -1212,7 +1214,9 @@ type exchangeResult struct {
 // sendOrdinary sends one ordinary client message and answers it.
 func (b *Bridge) sendOrdinary(p *pending) {
 	defer p.closeWrote()
+	bound := changesSession(p.msg)
 	b.mu.Lock()
+	b.sessionBound = b.sessionBound || bound
 	gen := p.gen
 	b.mu.Unlock()
 	matchKey := ""
@@ -1615,10 +1619,9 @@ func (b *Bridge) serverNotification(m *message, gen uint64, stop <-chan struct{}
 	b.w.enqueue(outFrame{data: out, gen: gen}, stop)
 }
 
-// sessionLost ends the current generation. Recovery (re-open and replay,
-// FR-009b) is not implemented yet, so the bridge ends with exit 1: held and
-// later requests get the not-delivered error, in-flight ones finish with
-// their own outcome. Every exchange of the generation that has not written
+// sessionLost ends a generation we cannot safely recover. The bridge exits
+// with code 1. Held and later requests get the not-delivered error; in-flight
+// ones finish with their own outcome. Every exchange that has not written
 // a byte is fenced, so nothing more reaches the old target. gone records
 // that the core proved the session gone (no DELETE is sent then).
 func (b *Bridge) sessionLost(gone bool) {
@@ -1711,7 +1714,7 @@ func (b *Bridge) handshake(p *pending) {
 			if left <= 0 {
 				continue
 			}
-			if b.tryInitialize(p, t, left) {
+			if b.tryInitialize(p, t, left, sessionHeaders{}) {
 				return
 			}
 		}
@@ -1751,7 +1754,10 @@ func (b *Bridge) sessionInstance() string {
 
 // tryInitialize sends the client's initialize to t. It returns false only
 // when the attempt proved nothing was delivered (keep waiting).
-func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration) bool {
+// During idle recovery, previous pins the same core but its expired session
+// ID must never be sent with initialize.
+func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration, previous sessionHeaders) bool {
+	reopening := previous.id != ""
 	ctx, cancel := context.WithCancel(b.reqCtx)
 	defer cancel()
 	var tmu sync.Mutex
@@ -1773,7 +1779,7 @@ func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration) boo
 	}
 	// Shutdown fences an initialize that has not written a byte yet.
 	ex := &exchange{gate: func() bool { return !b.stopping() }}
-	req, err := t.newRequest(httptrace.WithClientTrace(withExchange(ctx, ex), trace), http.MethodPost, p.msg.raw, sessionHeaders{}, b.userAgent)
+	req, err := t.newRequest(httptrace.WithClientTrace(withExchange(ctx, ex), trace), http.MethodPost, p.msg.raw, sessionHeaders{instance: previous.instance}, b.userAgent)
 	if err != nil {
 		return false
 	}
@@ -1796,6 +1802,10 @@ func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration) boo
 	if !sessionHeadersBounded(resp.Header) ||
 		(cred != "" && (strings.Contains(sid, cred) || strings.Contains(instance, cred))) {
 		b.failInitialize(p, codeInternal, refusalMessage(resp.StatusCode, msgRefusalWithheld), nil)
+		return true
+	}
+	if reopening && (instance != previous.instance || sid == "" || sid == previous.id) {
+		b.sessionLost(false)
 		return true
 	}
 	if b.scoped && instance == "" {
@@ -1846,8 +1856,10 @@ func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration) boo
 		return true
 	}
 	if res.resp.errorObj != nil {
-		b.finish(p)
-		b.relayResponseUntil(p, res.resp, b.reqCtx.Done()) // accepted: never dropped (FR-009a)
+		if !reopening {
+			b.finish(p)
+			b.relayResponseUntil(p, res.resp, b.reqCtx.Done()) // accepted: never dropped (FR-009a)
+		}
 		b.terminate(&ExitError{Code: 1, Line: msgInitRefusedLine})
 		return true
 	}
@@ -1872,6 +1884,7 @@ func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration) boo
 		b.failInitialize(p, codeInternal, msgWithheld, nil)
 		return true
 	}
+	contract := handshakeContract(version, res.resp.result)
 	b.mu.Lock()
 	if b.gen != gen {
 		// The generation ended while the answer was read (e.g. a reply on
@@ -1881,6 +1894,18 @@ func (b *Bridge) tryInitialize(p *pending, t *target, attempt time.Duration) boo
 		return true
 	}
 	b.sess.version = version
+	if reopening {
+		compatible := b.contract == contract
+		b.mu.Unlock()
+		if !compatible {
+			b.sessionLost(false)
+			return true
+		}
+		// The client has already received its initialize result.
+		go b.completeHandshake(p.msgInitialized)
+		return true
+	}
+	b.contract = contract
 	b.mu.Unlock()
 	b.finish(p)
 	// The initialize answer is queued before the phase changes, so nothing
@@ -2064,7 +2089,14 @@ func (b *Bridge) completeHandshake(m *message) {
 	case <-b.stopSend:
 		return
 	}
+	if gen > 1 {
+		b.refreshLists(gen)
+	}
 	b.mu.Lock()
+	if gen != b.gen || b.stopping() {
+		b.mu.Unlock()
+		return
+	}
 	b.phase = phaseReady
 	b.gateOpen = true
 	b.queueCond.Broadcast()
@@ -2206,6 +2238,11 @@ func (b *Bridge) handleGETAnswer(resp *http.Response, gen uint64, sh sessionHead
 	status := resp.StatusCode
 	switch {
 	case status == http.StatusOK && isEventStream(resp.Header.Get("Content-Type")):
+		b.mu.Lock()
+		if gen == b.gen {
+			b.streamOpened = true
+		}
+		b.mu.Unlock()
 		opened()
 		sr := newSSEReader(resp.Body)
 		for {
@@ -2232,6 +2269,9 @@ func (b *Bridge) handleGETAnswer(resp *http.Response, gen uint64, sh sessionHead
 		opened()
 		return true
 	case status == http.StatusNotFound:
+		if b.reopenIdle(gen, sh, trusted) {
+			return true
+		}
 		// End the generation before the barrier opens, so no held message
 		// is released toward a session the GET proved gone.
 		b.sessionLost(trusted)
@@ -2263,6 +2303,13 @@ func (t *tracker) add() bool {
 	}
 	t.n++
 	return true
+}
+
+// alone reports whether the calling worker is the only one in flight.
+func (t *tracker) alone() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.closed && t.n == 1
 }
 
 // Done marks one unit of work finished.
